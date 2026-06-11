@@ -1,26 +1,40 @@
-import { banco, caminhoBanco, tipoBanco, verificarConexaoBanco } from "./database.js";
+import { caminhoBanco, tipoBanco, verificarConexaoBanco } from "./database.js";
+import {
+  createMembership,
+  createPlan,
+  createStudent,
+  deactivatePlan,
+  deleteMembership,
+  deleteStudentWithMemberships,
+  findExistingStudentContact,
+  findStudentCredentialsById,
+  listMemberships,
+  listPlans,
+  listStudentMemberships,
+  listStudents,
+  updateMembership,
+  updatePlan,
+  updateStudent,
+} from "./repositories.js";
 import {
   buildSearchTerm,
+  consultarEnderecoViaCEP,
   createHttpError,
-  parsePositiveInteger,
   ensureUniqueActiveMembership,
+  enviarEmail,
   findMembershipById,
   findPlanById,
   findStudentById,
   findStudentByLogin,
-  mapMembership,
-  mapPlan,
-  mapStudent,
   normalizeMembershipStatus,
   parseBooleanQuery,
   parsePagination,
+  parsePositiveInteger,
+  processarPagamento,
   toTrimmedString,
   validateMembershipPayload,
   validatePlanPayload,
   validateStudentPayload,
-  consultarEnderecoViaCEP,
-  processarPagamento,
-  enviarEmail,
 } from "./utils.js";
 
 const getRequestPayload = (request) =>
@@ -28,67 +42,173 @@ const getRequestPayload = (request) =>
     ? request.body
     : request.query;
 
-const registerRoutes = (app) => {
-  // Exemplo: rota para consultar endereço viaCEP
+const sendSuccess = (response, data, status = 200) =>
+  response.status(status).json({ status: "success", data });
+
+const sendPaginated = (response, { data, total }, { page, limit }) =>
+  response.json({
+    status: "success",
+    meta: {
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    },
+    data,
+  });
+
+const sendNotFound = (_request, response) => {
+  response.status(404).json({
+    status: "error",
+    code: "NOT_FOUND",
+    message: "Rota nao encontrada.",
+  });
+};
+
+const sendErrorResponse = (response, status, code, message, details) => {
+  response.status(status).json({
+    status: "error",
+    code,
+    message,
+    ...(details ? { details } : {}),
+  });
+};
+
+const handleErrors = (error, _request, response, _next) => {
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+    sendErrorResponse(response, 400, "INVALID_JSON", "JSON da requisicao invalido.");
+    return;
+  }
+
+  if (error.status) {
+    sendErrorResponse(
+      response,
+      error.status,
+      error.code ?? "REQUEST_ERROR",
+      error.message,
+      error.details,
+    );
+    return;
+  }
+
+  if (String(error.code ?? "").startsWith("SQLITE_CONSTRAINT")) {
+    sendErrorResponse(response, 409, "CONFLICT", "Ja existe um registro com estes dados unicos.");
+    return;
+  }
+
+  console.error(error);
+  sendErrorResponse(response, 500, "INTERNAL_SERVER_ERROR", "Erro interno no servidor.");
+};
+
+const academyData = {
+  about:
+    "ProThai e uma academia de Muay Thai dedicada a preparar atletas e alunos em um ambiente seguro, moderno e acolhedor.",
+  history:
+    "Fundada para levar lutas, disciplina e auto-confianca, a ProThai possui uma historia de crescimento gradual e compromisso com a comunidade local.",
+  contact: {
+    address: "Rua dos Guerreiros, 123 - Centro",
+    phone: "(11) 90000-0000",
+    email: "contato@prothai.com.br",
+  },
+  socials: [
+    { name: "Instagram", url: "https://instagram.com/prothai" },
+    { name: "Facebook", url: "https://facebook.com/prothai" },
+    { name: "YouTube", url: "https://youtube.com/prothai" },
+  ],
+};
+
+const getPlanOrFail = async (planId) => {
+  const plan = await findPlanById(planId);
+
+  if (!plan) {
+    throw createHttpError(404, "Plano nao encontrado.");
+  }
+
+  return plan;
+};
+
+const getStudentOrFail = async (studentId) => {
+  const student = await findStudentById(studentId);
+
+  if (!student) {
+    throw createHttpError(404, "Aluno nao encontrado.");
+  }
+
+  return student;
+};
+
+const getMembershipOrFail = async (membershipId) => {
+  const membership = await findMembershipById(membershipId);
+
+  if (!membership) {
+    throw createHttpError(404, "Matricula nao encontrada.");
+  }
+
+  return membership;
+};
+
+const getOptionalPositiveInteger = (value, fieldName) =>
+  value ? parsePositiveInteger(value, fieldName) : undefined;
+
+const mergePlanUpdate = (payload, existingPlan) => ({
+  slug: payload.slug ?? existingPlan.slug,
+  name: payload.name ?? existingPlan.name,
+  price: payload.price ?? existingPlan.price,
+  billingPeriod: payload.billingPeriod ?? existingPlan.billingPeriod,
+  description: payload.description ?? existingPlan.description,
+  isActive: payload.isActive ?? existingPlan.isActive,
+});
+
+const mergeStudentUpdate = (payload, existingStudent) => ({
+  name: payload.name ?? existingStudent.name,
+  email: payload.email ?? existingStudent.email,
+  phone: payload.phone ?? existingStudent.phone,
+  password: payload.password ?? existingStudent.password,
+  role: existingStudent.role,
+});
+
+const validateUniqueStudentContact = async (payload) => {
+  const existingStudent = await findExistingStudentContact(payload);
+
+  if (!existingStudent) {
+    return;
+  }
+
+  const fields = [];
+
+  if (existingStudent.email === payload.email) {
+    fields.push("email");
+  }
+
+  if (existingStudent.phone === payload.phone) {
+    fields.push("phone");
+  }
+
+  throw createHttpError(
+    409,
+    "Aluno ja cadastrado com este email ou telefone.",
+    "CONFLICT",
+    { fields },
+  );
+};
+
+const registerIntegrationRoutes = (app) => {
   app.get("/api/viacep/:cep", async (request, response) => {
-    const { cep } = request.params;
-    const endereco = await consultarEnderecoViaCEP(cep);
-    response.json({ status: "success", data: endereco });
+    sendSuccess(response, await consultarEnderecoViaCEP(request.params.cep));
   });
 
-  // Exemplo: rota para processar pagamento
   app.post("/api/pagamento", async (request, response) => {
-    const resultado = await processarPagamento(request.body);
-    response.json({ status: "success", data: resultado });
+    sendSuccess(response, await processarPagamento(request.body));
   });
 
-  // Exemplo: rota para envio de e-mail
   app.post("/api/email", async (request, response) => {
-    const resultado = await enviarEmail(request.body);
-    response.json({ status: "success", data: resultado });
+    sendSuccess(response, await enviarEmail(request.body));
   });
-  app.post("/api/auth/login", async (request, response) => {
-    const requestPayload = getRequestPayload(request);
-    const identifier = toTrimmedString(requestPayload.identifier);
-    const password = String(requestPayload.password ?? "");
+};
 
-    if (!identifier || !password) {
-      throw createHttpError(400, "Informe identificador e senha.");
-    }
-
-    const student = await findStudentByLogin(identifier);
-    if (!student || student.password !== password) {
-      throw createHttpError(401, "Credenciais invalidas.");
-    }
-
-    const { password: _, ...filteredStudent } = student;
-
-    response.json({
-      status: "success",
-      data: filteredStudent,
-    });
-  });
-
+const registerSystemRoutes = (app) => {
   app.get("/api/academy", (_request, response) => {
-    response.json({
-      status: "success",
-      data: {
-        about:
-          "ProThai e uma academia de Muay Thai dedicada a preparar atletas e alunos em um ambiente seguro, moderno e acolhedor.",
-        history:
-          "Fundada para levar lutas, disciplina e auto-confiança, a ProThai possui uma historia de crescimento gradual e compromisso com a comunidade local.",
-        contact: {
-          address: "Rua dos Guerreiros, 123 - Centro",
-          phone: "(11) 90000-0000",
-          email: "contato@prothai.com.br",
-        },
-        socials: [
-          { name: "Instagram", url: "https://instagram.com/prothai" },
-          { name: "Facebook", url: "https://facebook.com/prothai" },
-          { name: "YouTube", url: "https://youtube.com/prothai" },
-        ],
-      },
-    });
+    sendSuccess(response, academyData);
   });
 
   app.get("/api/health", async (_request, response) => {
@@ -110,335 +230,111 @@ const registerRoutes = (app) => {
     });
   });
 
+  app.get("/", (_request, response) => {
+    response.send("API ProThai online.");
+  });
+};
+
+const registerAuthRoutes = (app) => {
+  app.post("/api/auth/login", async (request, response) => {
+    const requestPayload = getRequestPayload(request);
+    const identifier = toTrimmedString(requestPayload.identifier);
+    const password = String(requestPayload.password ?? "");
+
+    if (!identifier || !password) {
+      throw createHttpError(400, "Informe identificador e senha.");
+    }
+
+    const student = await findStudentByLogin(identifier);
+    if (!student || student.password !== password) {
+      throw createHttpError(401, "Credenciais invalidas.");
+    }
+
+    const { password: _password, ...filteredStudent } = student;
+    sendSuccess(response, filteredStudent);
+  });
+};
+
+const registerPlanRoutes = (app) => {
   app.get("/api/plans", async (request, response) => {
-    const search = buildSearchTerm(request.query.search);
-    const isActive = parseBooleanQuery(request.query.active);
-    const { limit, page, offset } = parsePagination(request.query);
-
-    const whereClauses = [];
-    const params = { limit, offset };
-
-    if (search) {
-      whereClauses.push(
-        `(LOWER(name) LIKE @search OR LOWER(slug) LIKE @search OR LOWER(description) LIKE @search)`,
-      );
-      params.search = search;
-    }
-
-    if (isActive !== undefined) {
-      whereClauses.push("is_active = @isActive");
-      params.isActive = isActive ? 1 : 0;
-    }
-
-    const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
-    const totalRow = await banco
-      .prepare(`SELECT COUNT(*) AS count FROM plans ${whereSql}`)
-      .get(params);
-    const total = totalRow.count;
-
-    const plans = (await banco
-      .prepare(`
-        SELECT
-          id,
-          slug,
-          name,
-          price,
-          billing_period AS billingPeriod,
-          description,
-          is_active AS isActive,
-          created_at AS createdAt,
-          updated_at AS updatedAt
-        FROM plans
-        ${whereSql}
-        ORDER BY id ASC
-        LIMIT @limit OFFSET @offset
-      `)
-      .all(params)).map(mapPlan);
-
-    response.json({
-      status: "success",
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-      data: plans,
+    const pagination = parsePagination(request.query);
+    const result = listPlans({
+      search: buildSearchTerm(request.query.search),
+      isActive: parseBooleanQuery(request.query.active),
+      ...pagination,
     });
+
+    sendPaginated(response, result, pagination);
   });
 
   app.get("/api/plans/:id", async (request, response) => {
     const planId = parsePositiveInteger(request.params.id, "id do plano");
-    const plan = await findPlanById(planId);
-
-    if (!plan) {
-      throw createHttpError(404, "Plano nao encontrado.");
-    }
-
-    response.json({
-      status: "success",
-      data: plan,
-    });
+    sendSuccess(response, await getPlanOrFail(planId));
   });
 
   app.post("/api/plans", async (request, response) => {
     const payload = validatePlanPayload({ body: getRequestPayload(request), allowPartial: false });
+    const planId = createPlan(payload);
 
-    const result = await banco.prepare(`
-      INSERT INTO plans (
-        slug,
-        name,
-        price,
-        billing_period,
-        description,
-        is_active,
-        updated_at
-      )
-      VALUES (
-        @slug,
-        @name,
-        @price,
-        @billingPeriod,
-        @description,
-        @isActive,
-        CURRENT_TIMESTAMP
-      )
-    `).run({
-      ...payload,
-      isActive: (payload.isActive ?? true) ? 1 : 0,
-    });
-
-    const plan = await findPlanById(result.lastInsertRowid);
-
-    response.status(201).json({
-      status: "success",
-      data: plan,
-    });
+    sendSuccess(response, await findPlanById(planId), 201);
   });
 
   app.put("/api/plans/:id", async (request, response) => {
     const planId = parsePositiveInteger(request.params.id, "id do plano");
-    const existingPlan = await findPlanById(planId);
-
-    if (!existingPlan) {
-      throw createHttpError(404, "Plano nao encontrado.");
-    }
-
+    const existingPlan = await getPlanOrFail(planId);
     const payload = validatePlanPayload({ body: getRequestPayload(request), allowPartial: true });
 
-    const nextPlan = {
-      slug: payload.slug ?? existingPlan.slug,
-      name: payload.name ?? existingPlan.name,
-      price: payload.price ?? existingPlan.price,
-      billingPeriod: payload.billingPeriod ?? existingPlan.billingPeriod,
-      description: payload.description ?? existingPlan.description,
-      isActive: payload.isActive ?? existingPlan.isActive,
-    };
-
-    await banco.prepare(`
-      UPDATE plans
-      SET slug = @slug,
-          name = @name,
-          price = @price,
-          billing_period = @billingPeriod,
-          description = @description,
-          is_active = @isActive,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = @id
-    `).run({
-      id: planId,
-      ...nextPlan,
-      isActive: nextPlan.isActive ? 1 : 0,
-    });
-
-    response.json({
-      status: "success",
-      data: await findPlanById(planId),
-    });
+    updatePlan(planId, mergePlanUpdate(payload, existingPlan));
+    sendSuccess(response, await findPlanById(planId));
   });
 
   app.delete("/api/plans/:id", async (request, response) => {
     const planId = parsePositiveInteger(request.params.id, "id do plano");
-    const existingPlan = await findPlanById(planId);
+    await getPlanOrFail(planId);
 
-    if (!existingPlan) {
-      throw createHttpError(404, "Plano nao encontrado.");
-    }
-
-    await banco.prepare(`
-      UPDATE plans
-      SET is_active = 0,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(planId);
-
+    deactivatePlan(planId);
     response.json({
       status: "success",
       message: "Plano removido com sucesso.",
     });
   });
+};
 
+const registerStudentRoutes = (app) => {
   app.get("/api/students", async (request, response) => {
-    const search = buildSearchTerm(request.query.search);
-    const role = toTrimmedString(request.query.role);
-    const { limit, page, offset } = parsePagination(request.query);
-
-    const whereClauses = [];
-    const params = { limit, offset };
-
-    if (search) {
-      whereClauses.push(
-        `(LOWER(name) LIKE @search OR LOWER(email) LIKE @search OR phone LIKE @search)`,
-      );
-      params.search = search;
-    }
-
-    if (role) {
-      whereClauses.push("LOWER(role) = @role");
-      params.role = role.toLowerCase();
-    }
-
-    const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
-    const totalRow = await banco
-      .prepare(`SELECT COUNT(*) AS count FROM students ${whereSql}`)
-      .get(params);
-    const total = totalRow.count;
-
-    const students = (await banco
-      .prepare(`
-        SELECT
-          id,
-          name,
-          email,
-          phone,
-          created_at AS createdAt,
-          updated_at AS updatedAt
-        FROM students
-        ${whereSql}
-        ORDER BY id ASC
-        LIMIT @limit OFFSET @offset
-      `)
-      .all(params)).map(mapStudent);
-
-    response.json({
-      status: "success",
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-      data: students,
+    const pagination = parsePagination(request.query);
+    const result = listStudents({
+      search: buildSearchTerm(request.query.search),
+      role: toTrimmedString(request.query.role),
+      ...pagination,
     });
+
+    sendPaginated(response, result, pagination);
   });
 
   app.get("/api/students/:id", async (request, response) => {
     const studentId = parsePositiveInteger(request.params.id, "id do aluno");
-    const student = await findStudentById(studentId);
-
-    if (!student) {
-      throw createHttpError(404, "Aluno nao encontrado.");
-    }
-
-    response.json({
-      status: "success",
-      data: student,
-    });
+    sendSuccess(response, await getStudentOrFail(studentId));
   });
 
   app.get("/api/students/:id/memberships", async (request, response) => {
     const studentId = parsePositiveInteger(request.params.id, "id do aluno");
-    const student = await findStudentById(studentId);
-    if (!student) {
-      throw createHttpError(404, "Aluno nao encontrado.");
-    }
+    await getStudentOrFail(studentId);
 
-    const memberships = (await banco
-      .prepare(`
-        SELECT
-          m.id,
-          m.student_id AS studentId,
-          m.plan_id AS planId,
-          m.status,
-          m.started_at AS startedAt,
-          m.updated_at AS updatedAt,
-          m.end_reason AS endReason,
-          s.name AS studentName,
-          s.email AS studentEmail,
-          s.phone AS studentPhone,
-          p.slug AS planSlug,
-          p.name AS planName,
-          p.price AS planPrice,
-          p.billing_period AS planBillingPeriod,
-          p.is_active AS planIsActive
-        FROM memberships m
-        INNER JOIN students s ON s.id = m.student_id
-        INNER JOIN plans p ON p.id = m.plan_id
-        WHERE m.student_id = @studentId
-        ORDER BY m.id DESC
-      `)
-      .all({ studentId })).map(mapMembership);
-
-    response.json({
-      status: "success",
-      data: memberships,
-    });
+    sendSuccess(response, listStudentMemberships(studentId));
   });
 
   app.post("/api/students", async (request, response) => {
     const payload = validateStudentPayload({ body: getRequestPayload(request) });
-    const existingStudent = await banco
-      .prepare(`
-        SELECT email, phone
-        FROM students
-        WHERE LOWER(email) = @email
-          OR phone = @phone
-        LIMIT 1
-      `)
-      .get({
-        email: payload.email,
-        phone: payload.phone,
-      });
+    await validateUniqueStudentContact(payload);
 
-    if (existingStudent) {
-      const fields = [];
-
-      if (existingStudent.email === payload.email) {
-        fields.push("email");
-      }
-
-      if (existingStudent.phone === payload.phone) {
-        fields.push("phone");
-      }
-
-      throw createHttpError(
-        409,
-        "Aluno ja cadastrado com este email ou telefone.",
-        "CONFLICT",
-        { fields },
-      );
-    }
-
-    const result = await banco.prepare(`
-      INSERT INTO students (name, email, phone, password, role, updated_at)
-      VALUES (@name, @email, @phone, @password, 'student', CURRENT_TIMESTAMP)
-    `).run(payload);
-
-    response.status(201).json({
-      status: "success",
-      data: await findStudentById(result.lastInsertRowid),
-    });
+    const studentId = createStudent(payload);
+    sendSuccess(response, await findStudentById(studentId), 201);
   });
 
   app.put("/api/students/:id", async (request, response) => {
     const studentId = parsePositiveInteger(request.params.id, "id do aluno");
-    const existingStudent = await banco
-      .prepare(`
-        SELECT *
-        FROM students
-        WHERE id = ?
-      `)
-      .get(studentId);
+    const existingStudent = findStudentCredentialsById(studentId);
 
     if (!existingStudent) {
       throw createHttpError(404, "Aluno nao encontrado.");
@@ -446,150 +342,37 @@ const registerRoutes = (app) => {
 
     const payload = validateStudentPayload({ body: getRequestPayload(request), allowPartial: true });
 
-    await banco.prepare(`
-      UPDATE students
-      SET name = @name,
-          email = @email,
-          phone = @phone,
-          password = @password,
-          role = @role,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = @id
-    `).run({
-      id: studentId,
-      name: payload.name ?? existingStudent.name,
-      email: payload.email ?? existingStudent.email,
-      phone: payload.phone ?? existingStudent.phone,
-      password: payload.password ?? existingStudent.password,
-      role: existingStudent.role,
-    });
-
-    response.json({
-      status: "success",
-      data: await findStudentById(studentId),
-    });
+    updateStudent(studentId, mergeStudentUpdate(payload, existingStudent));
+    sendSuccess(response, await findStudentById(studentId));
   });
 
   app.delete("/api/students/:id", async (request, response) => {
     const studentId = parsePositiveInteger(request.params.id, "id do aluno");
-    const existingStudent = await findStudentById(studentId);
+    await getStudentOrFail(studentId);
 
-    if (!existingStudent) {
-      throw createHttpError(404, "Aluno nao encontrado.");
-    }
-
-    try {
-      banco.exec("BEGIN");
-      await banco.prepare("DELETE FROM memberships WHERE student_id = ?").run(studentId);
-      await banco.prepare("DELETE FROM students WHERE id = ?").run(studentId);
-      banco.exec("COMMIT");
-    } catch (error) {
-      banco.exec("ROLLBACK");
-      throw error;
-    }
-
+    deleteStudentWithMemberships(studentId);
     response.status(204).send();
   });
+};
 
+const registerMembershipRoutes = (app) => {
   app.get("/api/memberships", async (request, response) => {
-    const search = buildSearchTerm(request.query.search);
+    const pagination = parsePagination(request.query);
     const status = toTrimmedString(request.query.status);
-    const studentId = request.query.studentId
-      ? parsePositiveInteger(request.query.studentId, "studentId")
-      : undefined;
-    const planId = request.query.planId
-      ? parsePositiveInteger(request.query.planId, "planId")
-      : undefined;
-    const { limit, page, offset } = parsePagination(request.query);
-
-    const whereClauses = [];
-    const params = { limit, offset };
-
-    if (search) {
-      whereClauses.push(
-        `(LOWER(s.name) LIKE @search OR LOWER(s.email) LIKE @search OR LOWER(p.name) LIKE @search OR LOWER(p.slug) LIKE @search)`,
-      );
-      params.search = search;
-    }
-
-    if (status) {
-      params.status = normalizeMembershipStatus(status);
-      whereClauses.push("m.status = @status");
-    }
-
-    if (studentId) {
-      whereClauses.push("m.student_id = @studentId");
-      params.studentId = studentId;
-    }
-
-    if (planId) {
-      whereClauses.push("m.plan_id = @planId");
-      params.planId = planId;
-    }
-
-    const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
-    const totalRow = await banco
-      .prepare(`
-        SELECT COUNT(*) AS count
-        FROM memberships m
-        INNER JOIN students s ON s.id = m.student_id
-        INNER JOIN plans p ON p.id = m.plan_id
-        ${whereSql}
-      `)
-      .get(params);
-    const total = totalRow.count;
-
-    const memberships = (await banco
-      .prepare(`
-        SELECT
-          m.id,
-          m.student_id AS studentId,
-          m.plan_id AS planId,
-          m.status,
-          m.started_at AS startedAt,
-          m.updated_at AS updatedAt,
-          m.end_reason AS endReason,
-          s.name AS studentName,
-          s.email AS studentEmail,
-          s.phone AS studentPhone,
-          p.slug AS planSlug,
-          p.name AS planName,
-          p.price AS planPrice,
-          p.billing_period AS planBillingPeriod,
-          p.is_active AS planIsActive
-        FROM memberships m
-        INNER JOIN students s ON s.id = m.student_id
-        INNER JOIN plans p ON p.id = m.plan_id
-        ${whereSql}
-        ORDER BY m.id DESC
-        LIMIT @limit OFFSET @offset
-      `)
-      .all(params)).map(mapMembership);
-
-    response.json({
-      status: "success",
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-      data: memberships,
+    const result = listMemberships({
+      search: buildSearchTerm(request.query.search),
+      status: status ? normalizeMembershipStatus(status) : undefined,
+      studentId: getOptionalPositiveInteger(request.query.studentId, "studentId"),
+      planId: getOptionalPositiveInteger(request.query.planId, "planId"),
+      ...pagination,
     });
+
+    sendPaginated(response, result, pagination);
   });
 
   app.get("/api/memberships/:id", async (request, response) => {
     const membershipId = parsePositiveInteger(request.params.id, "id da matricula");
-    const membership = await findMembershipById(membershipId);
-
-    if (!membership) {
-      throw createHttpError(404, "Matricula nao encontrada.");
-    }
-
-    response.json({
-      status: "success",
-      data: membership,
-    });
+    sendSuccess(response, await getMembershipOrFail(membershipId));
   });
 
   app.post("/api/memberships", async (request, response) => {
@@ -602,170 +385,84 @@ const registerRoutes = (app) => {
       throw createHttpError(400, "studentId e obrigatorio.");
     }
 
-    const student = await findStudentById(payload.studentId);
-    if (!student) {
-      throw createHttpError(404, "Aluno nao encontrado.");
-    }
-
-    const plan = await findPlanById(payload.planId);
-    if (!plan) {
-      throw createHttpError(404, "Plano nao encontrado.");
-    }
-
-    if (!plan.isActive) {
-      throw createHttpError(400, "Plano inativo nao pode ser contratado.");
-    }
-
+    await validateMembershipRelations(payload.studentId, payload.planId);
     await ensureUniqueActiveMembership({
       studentId: payload.studentId,
       status: payload.status ?? "ativa",
     });
 
-    const startedAt = payload.startedAt ?? new Date().toISOString();
-    const result = await banco.prepare(`
-      INSERT INTO memberships (
-        student_id,
-        plan_id,
-        status,
-        started_at,
-        updated_at,
-        end_reason
-      )
-      VALUES (
-        @studentId,
-        @planId,
-        @status,
-        @startedAt,
-        CURRENT_TIMESTAMP,
-        @endReason
-      )
-    `).run({
+    const membershipId = createMembership({
       studentId: payload.studentId,
       planId: payload.planId,
       status: payload.status ?? "ativa",
-      startedAt,
+      startedAt: payload.startedAt ?? new Date().toISOString(),
       endReason: payload.endReason ?? "",
     });
 
-    response.status(201).json({
-      status: "success",
-      data: await findMembershipById(result.lastInsertRowid),
-    });
+    sendSuccess(response, await findMembershipById(membershipId), 201);
   });
 
   app.put("/api/memberships/:id", async (request, response) => {
     const membershipId = parsePositiveInteger(request.params.id, "id da matricula");
-    const existingMembership = await findMembershipById(membershipId);
-
-    if (!existingMembership) {
-      throw createHttpError(404, "Matricula nao encontrada.");
-    }
-
+    const existingMembership = await getMembershipOrFail(membershipId);
     const payload = validateMembershipPayload({
       body: getRequestPayload(request),
       allowPartial: true,
     });
-    const nextStudentId = payload.studentId ?? existingMembership.studentId;
 
-    const student = await findStudentById(nextStudentId);
-    if (!student) {
-      throw createHttpError(404, "Aluno nao encontrado.");
-    }
+    const nextMembership = {
+      studentId: payload.studentId ?? existingMembership.studentId,
+      planId: payload.planId ?? existingMembership.planId,
+      status: payload.status ?? existingMembership.status,
+      startedAt: payload.startedAt ?? existingMembership.startedAt,
+      endReason: payload.endReason ?? existingMembership.endReason,
+    };
 
-    const nextPlanId = payload.planId ?? existingMembership.planId;
-    const plan = await findPlanById(nextPlanId);
-    if (!plan) {
-      throw createHttpError(404, "Plano nao encontrado.");
-    }
-
-    if (!plan.isActive) {
-      throw createHttpError(400, "Plano inativo nao pode ser associado.");
-    }
-
-    const nextStatus = payload.status ?? existingMembership.status;
+    await validateMembershipRelations(nextMembership.studentId, nextMembership.planId, {
+      inactivePlanMessage: "Plano inativo nao pode ser associado.",
+    });
     await ensureUniqueActiveMembership({
-      studentId: nextStudentId,
-      status: nextStatus,
+      studentId: nextMembership.studentId,
+      status: nextMembership.status,
       membershipId,
     });
 
-    await banco.prepare(`
-      UPDATE memberships
-      SET student_id = @studentId,
-          plan_id = @planId,
-          status = @status,
-          started_at = @startedAt,
-          updated_at = CURRENT_TIMESTAMP,
-          end_reason = @endReason
-      WHERE id = @id
-    `).run({
-      id: membershipId,
-      studentId: nextStudentId,
-      planId: nextPlanId,
-      status: nextStatus,
-      startedAt: payload.startedAt ?? existingMembership.startedAt,
-      endReason: payload.endReason ?? existingMembership.endReason,
-    });
-
-    response.json({
-      status: "success",
-      data: await findMembershipById(membershipId),
-    });
+    updateMembership(membershipId, nextMembership);
+    sendSuccess(response, await findMembershipById(membershipId));
   });
 
   app.delete("/api/memberships/:id", async (request, response) => {
     const membershipId = parsePositiveInteger(request.params.id, "id da matricula");
-    const membership = await findMembershipById(membershipId);
+    await getMembershipOrFail(membershipId);
 
-    if (!membership) {
-      throw createHttpError(404, "Matricula nao encontrada.");
-    }
-
-    await banco.prepare("DELETE FROM memberships WHERE id = ?").run(membershipId);
-
+    deleteMembership(membershipId);
     response.status(204).send();
   });
+};
 
-  app.get("/", (_request, response) => {
-    response.send("API ProThai online.");
-  });
+const validateMembershipRelations = async (
+  studentId,
+  planId,
+  { inactivePlanMessage = "Plano inativo nao pode ser contratado." } = {},
+) => {
+  await getStudentOrFail(studentId);
 
-  app.use((_request, response) => {
-    response.status(404).json({
-      status: "error",
-      code: "NOT_FOUND",
-      message: "Rota nao encontrada.",
-    });
-  });
+  const plan = await getPlanOrFail(planId);
+  if (!plan.isActive) {
+    throw createHttpError(400, inactivePlanMessage);
+  }
+};
 
-  app.use((error, _request, response, _next) => {
-    const sendError = (status, code, message, details) => {
-      response.status(status).json({
-        status: "error",
-        code,
-        message,
-        ...(details ? { details } : {}),
-      });
-    };
+const registerRoutes = (app) => {
+  registerIntegrationRoutes(app);
+  registerSystemRoutes(app);
+  registerAuthRoutes(app);
+  registerPlanRoutes(app);
+  registerStudentRoutes(app);
+  registerMembershipRoutes(app);
 
-    if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
-      sendError(400, "INVALID_JSON", "JSON da requisicao invalido.");
-      return;
-    }
-
-    if (error.status) {
-      sendError(error.status, error.code ?? "REQUEST_ERROR", error.message, error.details);
-      return;
-    }
-
-    if (String(error.code ?? "").startsWith("SQLITE_CONSTRAINT")) {
-      sendError(409, "CONFLICT", "Ja existe um registro com estes dados unicos.");
-      return;
-    }
-
-    console.error(error);
-    sendError(500, "INTERNAL_SERVER_ERROR", "Erro interno no servidor.");
-  });
+  app.use(sendNotFound);
+  app.use(handleErrors);
 };
 
 export { registerRoutes };
